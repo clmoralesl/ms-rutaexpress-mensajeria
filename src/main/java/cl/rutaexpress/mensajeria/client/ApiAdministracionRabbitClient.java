@@ -18,48 +18,83 @@ import org.springframework.web.util.DefaultUriBuilderFactory;
 
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 @Component
 public class ApiAdministracionRabbitClient implements ConsultaTopologia {
 
-    private final RestClient restClient;
+    private final List<RestClient> clientes;
 
     public ApiAdministracionRabbitClient(
             RestClient.Builder builder,
-            @Value("${rutaexpress.mensajeria.admin-url}") String url,
+            @Value("${rutaexpress.mensajeria.admin-url}") String urls,
             @Value("${spring.rabbitmq.username}") String usuario,
             @Value("${spring.rabbitmq.password}") String clave) {
+        if (urls == null) {
+            throw new IllegalArgumentException("La lista de URLs no puede ser nula");
+        }
+        List<String> listaUrls = Arrays.stream(urls.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+        if (listaUrls.isEmpty()) {
+            throw new IllegalArgumentException("La lista de URLs no puede estar vacia");
+        }
+        for (String url : listaUrls) {
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                throw new IllegalArgumentException("La URL debe comenzar con http:// o https://: " + url);
+            }
+        }
+
         HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
-        JdkClientHttpRequestFactory fabrica = new JdkClientHttpRequestFactory(http);
-        fabrica.setReadTimeout(Duration.ofSeconds(5));
-        DefaultUriBuilderFactory uris = new DefaultUriBuilderFactory(url);
-        uris.setEncodingMode(DefaultUriBuilderFactory.EncodingMode.NONE);
-        this.restClient = builder.requestFactory(fabrica).uriBuilderFactory(uris)
-                .defaultHeaders(h -> h.setBasicAuth(usuario, clave)).build();
+        this.clientes = listaUrls.stream().map(url -> {
+            JdkClientHttpRequestFactory fabrica = new JdkClientHttpRequestFactory(http);
+            fabrica.setReadTimeout(Duration.ofSeconds(5));
+            DefaultUriBuilderFactory uris = new DefaultUriBuilderFactory(url);
+            uris.setEncodingMode(DefaultUriBuilderFactory.EncodingMode.NONE);
+            return builder.clone()
+                    .requestFactory(fabrica)
+                    .uriBuilderFactory(uris)
+                    .defaultHeaders(h -> h.setBasicAuth(usuario, clave))
+                    .build();
+        }).toList();
+    }
+
+    private <T> T conRespaldo(Function<RestClient, T> llamada) {
+        ResourceAccessException ultima = null;
+        for (RestClient cliente : clientes) {
+            try {
+                return llamada.apply(cliente);
+            } catch (ResourceAccessException ex) {
+                ultima = ex;
+            }
+        }
+        throw ultima;
     }
 
     @Override
     public List<ColaResumen> listarColas() {
         try {
-            List<ColaApi> respuesta = restClient.get()
+            List<ColaApi> respuesta = conRespaldo(c -> c.get()
                     .uri("/api/queues/%2F")
                     .retrieve()
-                    .body(new ParameterizedTypeReference<List<ColaApi>>() {});
+                    .body(new ParameterizedTypeReference<List<ColaApi>>() {}));
 
             if (respuesta == null) {
                 return Collections.emptyList();
             }
 
             return respuesta.stream()
-                    .map(c -> new ColaResumen(
-                            c.name(),
-                            c.durable() != null && c.durable(),
-                            c.messages() != null ? c.messages() : 0L,
-                            c.consumers() != null ? c.consumers() : 0,
-                            c.arguments() != null ? c.arguments() : Collections.emptyMap(),
+                    .map(col -> new ColaResumen(
+                            col.name(),
+                            col.durable() != null && col.durable(),
+                            col.messages() != null ? col.messages() : 0L,
+                            col.consumers() != null ? col.consumers() : 0,
+                            col.arguments() != null ? col.arguments() : Collections.emptyMap(),
                             false
                     ))
                     .toList();
@@ -71,10 +106,10 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public List<ExchangeResumen> listarExchanges() {
         try {
-            List<ExchangeApi> respuesta = restClient.get()
+            List<ExchangeApi> respuesta = conRespaldo(c -> c.get()
                     .uri("/api/exchanges/%2F")
                     .retrieve()
-                    .body(new ParameterizedTypeReference<List<ExchangeApi>>() {});
+                    .body(new ParameterizedTypeReference<List<ExchangeApi>>() {}));
 
             if (respuesta == null) {
                 return Collections.emptyList();
@@ -96,10 +131,10 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public List<BindingResumen> listarBindings() {
         try {
-            List<BindingApi> respuesta = restClient.get()
+            List<BindingApi> respuesta = conRespaldo(c -> c.get()
                     .uri("/api/bindings/%2F")
                     .retrieve()
-                    .body(new ParameterizedTypeReference<List<BindingApi>>() {});
+                    .body(new ParameterizedTypeReference<List<BindingApi>>() {}));
 
             if (respuesta == null) {
                 return Collections.emptyList();
@@ -122,10 +157,13 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public boolean existeCola(String nombre) {
         try {
-            restClient.get()
-                    .uri("/api/queues/%2F/{n}", nombre)
-                    .retrieve()
-                    .toBodilessEntity();
+            conRespaldo(c -> {
+                c.get()
+                        .uri("/api/queues/%2F/{n}", nombre)
+                        .retrieve()
+                        .toBodilessEntity();
+                return null;
+            });
             return true;
         } catch (HttpClientErrorException.NotFound ex) {
             return false;
@@ -137,10 +175,13 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public boolean existeExchange(String nombre) {
         try {
-            restClient.get()
-                    .uri("/api/exchanges/%2F/{n}", nombre)
-                    .retrieve()
-                    .toBodilessEntity();
+            conRespaldo(c -> {
+                c.get()
+                        .uri("/api/exchanges/%2F/{n}", nombre)
+                        .retrieve()
+                        .toBodilessEntity();
+                return null;
+            });
             return true;
         } catch (HttpClientErrorException.NotFound ex) {
             return false;
@@ -152,10 +193,10 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public boolean existeBinding(String exchange, String cola, String clave) {
         try {
-            List<BindingApi> bindings = restClient.get()
+            List<BindingApi> bindings = conRespaldo(c -> c.get()
                     .uri("/api/bindings/%2F/e/{ex}/q/{cola}", exchange, cola)
                     .retrieve()
-                    .body(new ParameterizedTypeReference<List<BindingApi>>() {});
+                    .body(new ParameterizedTypeReference<List<BindingApi>>() {}));
 
             if (bindings == null || bindings.isEmpty()) {
                 return false;
@@ -176,10 +217,10 @@ public class ApiAdministracionRabbitClient implements ConsultaTopologia {
     @Override
     public boolean tieneBindingsComoOrigen(String exchange) {
         try {
-            List<BindingApi> bindings = restClient.get()
+            List<BindingApi> bindings = conRespaldo(c -> c.get()
                     .uri("/api/exchanges/%2F/{ex}/bindings/source", exchange)
                     .retrieve()
-                    .body(new ParameterizedTypeReference<List<BindingApi>>() {});
+                    .body(new ParameterizedTypeReference<List<BindingApi>>() {}));
 
             return bindings != null && !bindings.isEmpty();
         } catch (HttpClientErrorException.NotFound ex) {
